@@ -2,8 +2,9 @@ namespace s1ap
 
 // The hand-written part of the typed codec in typed.blood.
 
-/// A string value: octets `[off, off + len)` of the message's `data`, and its
-/// size `n` in bits (BIT STRING) or octets.
+/// A string value: octets `[off, off + len)`, and its size `n` in bits (BIT
+/// STRING) or octets. An offset below the input's length refers to the input;
+/// one at or above it refers to the message's `extra`.
 @derive(Copy)
 pub struct Str {
     off: u32
@@ -13,10 +14,12 @@ pub struct Str {
 
 /// What a typed decode needs besides the reader.
 pub struct Ctx {
-    /// A copy of the input, followed by strings that could not point into it.
+    /// The strings that could not point into the input.
     data: Vec<u8>
-    /// Where the buffer being read starts in `data`.
+    /// Where the buffer being read starts, counting `data` as following the input.
     base: u64
+    /// The length of the input.
+    input: u64
     /// How many list entries may still be decoded.
     budget: u64
 }
@@ -39,15 +42,15 @@ fn take_str(buf: [u8], mut r: Reader, mut c: Ctx, bits: u64, n: u64) -> Str fail
         r.pos += bits
         Str { off: off.to_u32(), len: (bits >> 3).to_u32(), n: n.to_u32() }
     } else {
-        let start = c.data.len()
+        let had = c.data.len()
         r.take_bits(buf, bits, mut c.data)?
-        Str { off: start.to_u32(), len: (c.data.len() - start).to_u32(), n: n.to_u32() }
+        Str { off: (c.input + had).to_u32(), len: (c.data.len() - had).to_u32(), n: n.to_u32() }
     }
 }
 
 /// A string whose size is not limited to 64K, or lies outside the root: always copied.
 fn dec_long_str(buf: [u8], mut r: Reader, mut c: Ctx, unit: u64) -> Str fails { Error } {
-    let start = c.data.len()
+    let had = c.data.len()
     let total: u64 = 0
     loop () {
         let l = r.length(buf)?
@@ -56,7 +59,7 @@ fn dec_long_str(buf: [u8], mut r: Reader, mut c: Ctx, unit: u64) -> Str fails { 
         if !l.more { break }
         continue()
     }
-    Str { off: start.to_u32(), len: (c.data.len() - start).to_u32(), n: total.to_u32() }
+    Str { off: (c.input + had).to_u32(), len: (c.data.len() - had).to_u32(), n: total.to_u32() }
 }
 
 /// The number of entries of a SEQUENCE OF without a 16-bit upper bound.
@@ -114,7 +117,7 @@ fn dec_raw(buf: [u8], mut r: Reader, mut c: Ctx) -> Str fails { Error } {
         return take_str(buf, mut r, mut c, l.n * 8, l.n)?
     }
     let joined = join_fragments(buf, mut r, l.n)?
-    let start = c.data.len()
+    let start = c.input + c.data.len()
     c.data.push_bytes(joined)
     Str { off: start.to_u32(), len: joined.len().to_u32(), n: joined.len().to_u32() }
 }
@@ -132,16 +135,24 @@ fn join_fragments(buf: [u8], mut r: Reader, n: u64) -> Vec<u8> fails { Error } {
     joined
 }
 
-fn str_bytes(s: Str, data: [u8]) -> [u8] fails { Error } {
+fn str_bytes(s: Str, input: [u8], extra: [u8]) -> [u8] fails { Error } {
     let from = s.off.to_u64()
-    if from + s.len.to_u64() > data.len() {
+    let len = s.len.to_u64()
+    if from < input.len() {
+        if from + len > input.len() {
+            fail .BadValue
+        }
+        return input[from..from + len]
+    }
+    let at = from - input.len()
+    if at + len > extra.len() {
         fail .BadValue
     }
-    data[from..from + s.len.to_u64()]
+    extra[at..at + len]
 }
 
-fn enc_raw(s: Str, data: [u8], mut w: Writer) fails { Error } {
-    let bytes = str_bytes(s, data)?
+fn enc_raw(s: Str, input: [u8], extra: [u8], mut w: Writer) fails { Error } {
+    let bytes = str_bytes(s, input, extra)?
     if bytes.len() == 0 {
         fail .BadValue
     }
@@ -158,9 +169,9 @@ fn push_hex(mut out: std.bytes.Bytes, b: [u8]) {
     }
 }
 
-fn dump_raw(s: Str, data: [u8], mut out: std.bytes.Bytes) fails { Error } {
+fn dump_raw(s: Str, input: [u8], extra: [u8], mut out: std.bytes.Bytes) fails { Error } {
     out.push_str("raw:")
-    push_hex(mut out, str_bytes(s, data)?)
+    push_hex(mut out, str_bytes(s, input, extra)?)
 }
 
 /// A separator before every entry of a list but the first.

@@ -1,6 +1,7 @@
 namespace s1ap_bench
 
 // s1ap-bench decode|encode|decode-typed|encode-typed ITERATIONS HEX
+// s1ap-bench stream-fresh|stream-reuse ITERATIONS HEX...
 // Prints nanoseconds per call in the fastest of three loops, after a warm-up loop:
 // the same method as oxirush-s1ap's `compare` program.
 
@@ -59,11 +60,11 @@ fn run_typed(encode: bool, input: [u8], n: u64, message: s1ap.Message, mut out: 
     for _i in 0..n {
         if encode {
             out.clear()
-            s1ap.encode_message(message, mut out)?
+            s1ap.encode_message(message, input, mut out)?
             sink += out.len()
         } else {
             let decoded = s1ap.decode_message(input)?
-            sink += decoded.data.len()
+            sink += decoded.extra.len() + 1
         }
     }
     sink
@@ -72,7 +73,7 @@ fn run_typed(encode: bool, input: [u8], n: u64, message: s1ap.Message, mut out: 
 fn measure_typed(encode: bool, n: u64, input: [u8]) -> u64 fails { s1ap.Error } {
     let message = s1ap.decode_message(input)?
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536)
-    s1ap.encode_message(message, mut out)?
+    s1ap.encode_message(message, input, mut out)?
     if out.view_of() != input {
         fail .BadValue
     }
@@ -89,6 +90,41 @@ fn measure_typed(encode: bool, n: u64, input: [u8]) -> u64 fails { s1ap.Error } 
     fastest / n
 }
 
+/// Decode `inputs` in turn, `n` messages in all, each into a fresh message or all into one.
+fn run_stream(reuse: bool, inputs: Vec<Vec<u8>>, n: u64, mut message: s1ap.Message) -> u64 fails { s1ap.Error } {
+    let sink: u64 = 0
+    let at: u64 = 0
+    for _i in 0..n {
+        if reuse {
+            s1ap.decode_into(inputs[at], mut message)?
+            sink += message.extra.len() + 1
+        } else {
+            let decoded = s1ap.decode_message(inputs[at])?
+            sink += decoded.extra.len() + 1
+        }
+        at += 1
+        if at == inputs.len() {
+            at = 0
+        }
+    }
+    sink
+}
+
+fn measure_stream(reuse: bool, n: u64, inputs: Vec<Vec<u8>>) -> u64 fails { s1ap.Error } {
+    let message = s1ap.Message.new()
+    run_stream(reuse, inputs, n, mut message)?.black_box()
+    let fastest: u64 = std.u64.MAX
+    for _r in 0..3 {
+        let t0: u64 = std.perf.now_ns()
+        run_stream(reuse, inputs, n, mut message)?.black_box()
+        let el: u64 = std.perf.now_ns() - t0
+        if el < fastest {
+            fastest = el
+        }
+    }
+    fastest / n
+}
+
 pub fn main() fails { std.sys.IoError } {
     provide { std.sys.Host } {
         let args = std.os.args()
@@ -97,6 +133,16 @@ pub fn main() fails { std.sys.IoError } {
             return
         }
         let n = std.num.parse_u64(args[1]) catch { _ => 1000 }
+        // stream-fresh|stream-reuse ITERATIONS HEX...
+        if args[0] == "stream-fresh" || args[0] == "stream-reuse" {
+            let inputs: Vec<Vec<u8>> = Vec.new()
+            for i in 2..args.len() {
+                inputs.push(unhex(args[i]))
+            }
+            let ns = measure_stream(args[0] == "stream-reuse", n, inputs) catch { _ => 0 }
+            std.sys.Stdio.write_out("$ns\n")?
+            return
+        }
         let input = unhex(args[2])
         let encode = args[0] == "encode" || args[0] == "encode-typed"
         let typed = args[0] == "decode-typed" || args[0] == "encode-typed"

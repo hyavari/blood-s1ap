@@ -72,22 +72,65 @@ test "decode refuses an empty open type" {
     assert r.is_err()
 }
 
-fn sample_message() -> Message fails { Error } {
+fn sample_input() -> Vec<u8> {
     let input: Vec<u8> = Vec.new()
     for i in 0..19 {
         input.push(SAMPLE[i])
     }
-    decode_message(input)?
+    input
+}
+
+/// Whether `m` encodes back to exactly `input`.
+fn round_trips(m: Message, input: [u8]) -> bool {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let r = try encode_message(m, input, mut out)
+    r.is_ok() && out.view_of() == input
 }
 
 test "the typed sample round-trips" {
-    let m = sample_message()?
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    encode_message(m, mut out)?
-    assert out.len() == 19
-    for i in 0..19 {
-        assert out.view_of()[i] == SAMPLE[i]
+    let input = sample_input()
+    let m = decode_message(input)?
+    assert round_trips(m, input)
+}
+
+test "decode_into gives the same message again and again" {
+    let input = sample_input()
+    let m = Message.new()
+    assert !round_trips(m, input)
+    decode_into(input, mut m)?
+    assert round_trips(m, input)
+    // An ErrorIndication with no IEs, then the sample again.
+    let empty: Vec<u8> = Vec.new()
+    for b in [0u8, 15, 64, 3, 0, 0, 0] {
+        empty.push(b)
     }
+    decode_into(empty, mut m)?
+    assert round_trips(m, empty)
+    decode_into(input, mut m)?
+    assert round_trips(m, input)
+}
+
+test "a failed decode_into leaves a message that cannot be encoded" {
+    let input = sample_input()
+    let m = Message.new()
+    decode_into(input, mut m)?
+    let cut: Vec<u8> = Vec.new()
+    for i in 0..18 {
+        cut.push(input[i])
+    }
+    assert (try decode_into(cut, mut m)).is_err()
+    assert !round_trips(m, cut)
+    assert !round_trips(m, input)
+    decode_into(input, mut m)?
+    assert round_trips(m, input)
+}
+
+test "encode_message refuses another input's length" {
+    let input = sample_input()
+    let m = decode_message(input)?
+    input.push(0)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert (try encode_message(m, input, mut out)).is_err()
 }
 
 test "the typed decoder refuses an empty open type" {

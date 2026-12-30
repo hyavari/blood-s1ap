@@ -29,6 +29,90 @@ def cap(text):
     return out[0].upper() + out[1:]
 
 
+# The public functions.
+TOP = '''
+/// A decoded S1AP-PDU. Its strings point into the input it was decoded from, or
+/// into `extra`, so keep the input for as long as you use the message. A message
+/// built by hand keeps every string in `extra` and has an empty input.
+pub struct Message {
+    pdu: @PDU
+    extra: Vec<u8>
+    /// The length of the input, or NOT_DECODED after a failed `decode_into`.
+    input: u64
+}
+
+const NOT_DECODED: u64 = 18446744073709551615
+
+/// An empty message for `decode_into` to fill.
+pub fn Message.new() -> Message {
+    Message { pdu: .Unknown { index: 0, raw: Str { off: 0, len: 0, n: 0 } }, extra: Vec.new(), input: NOT_DECODED }
+}
+
+/// Decode one S1AP-PDU, which must fill `buf`.
+pub fn decode_message(buf: [u8]) -> Message fails { Error } {
+    if buf.len() > 16777216 {
+        fail .TooBig
+    }
+    let c = Ctx { data: Vec.new(), base: 0, input: buf.len(), budget: MAX_NODES }
+    let r = Reader { pos: 0, end: buf.len() * 8 }
+    let pdu = dec_@TOP(buf, mut r, mut c)?
+    if r.end - r.pos >= 8 {
+        fail .BadLength
+    }
+    let Ctx { data, .. } = move c
+    Message { pdu, extra: data, input: buf.len() }
+}
+
+/// Like `decode_message`, reusing the lists and buffer of `m`. Storage is reused
+/// where the new message has the same shape as the old one. After a failure `m`
+/// holds part of a message: `encode_message` refuses it until a decode succeeds.
+pub fn decode_into(buf: [u8], mut m: Message) fails { Error } {
+    m.input = NOT_DECODED
+    if buf.len() > 16777216 {
+        fail .TooBig
+    }
+    let data = std.mem.replace(mut m.extra, Vec.new())
+    data.clear()
+    let c = Ctx { data, base: 0, input: buf.len(), budget: MAX_NODES }
+    let r = Reader { pos: 0, end: buf.len() * 8 }
+    let result = try into_@TOP(buf, mut r, mut c, mut m.pdu)
+    let Ctx { data, .. } = move c
+    m.extra = data
+    result?
+    if r.end - r.pos >= 8 {
+        fail .BadLength
+    }
+    m.input = buf.len()
+}
+
+/// Encode `m` appended to `out`. `input` is what `m` was decoded from, or empty
+/// for a message built by hand. Only its length is checked.
+/// Extension additions skipped by the decoder are not written back.
+pub fn encode_message(m: Message, input: [u8], mut out: std.bytes.Bytes) fails { Error } {
+    if input.len() != m.input {
+        fail .BadValue
+    }
+    let w = Writer { out: Vec.with_capacity(input.len() + m.extra.len() + 16), used: 0 }
+    enc_@TOP(m.pdu, input, m.extra, mut w)?
+    out.push_bytes(w.out.view_of())
+}
+
+/// The text form that s1ap-tool prints.
+pub fn dump_message(m: Message, input: [u8], mut out: std.bytes.Bytes) fails { Error } {
+    if input.len() != m.input {
+        fail .BadValue
+    }
+    dump_@TOP(m.pdu, input, m.extra, mut out)?
+}'''
+
+
+def out_count(root, ext):
+    """The lines that read the number of entries of a SEQUENCE OF."""
+    if ext:
+        return ['    let n: u64 = if r.bits(buf, 1)? == 1 { dec_long_count(buf, mut r)? } else { %s }' % root]
+    return ['    let n: u64 = ' + root]
+
+
 class Typed:
     def __init__(self, schema):
         self.s = schema
@@ -72,7 +156,36 @@ class Typed:
     def variant(self, target, key):
         return '%s_%d' % (cap(self.s.hints[target]), key)
 
+    def owns(self, i):
+        """Whether a value of type `i` holds a list, directly or inside."""
+        if i not in self.owned:
+            kind = self.kind(i)
+            if kind == 'SEQUENCE OF':
+                self.owned[i] = True
+            elif kind in ('SEQUENCE', 'CHOICE'):
+                self.owned[i] = any(self.owns(t) for _, t, _ in self.members(i))
+            elif kind == 'OPEN_TYPE':
+                self.owned[i] = any(self.owns(t) for _, t in self.rows(i))
+            else:
+                self.owned[i] = False
+        return self.owned[i]
+
+    def reuse_variant(self, variant, t, pad):
+        """Set the enum `v` to `.variant(value of type t)`, reusing the old value."""
+        fresh = '.%s(dec_%d(buf, mut r, mut c)?)' % (variant, t)
+        if not self.owns(t):
+            return [pad + 'v = ' + fresh]
+        # `match` cannot change what it looks at: move the value out, and put it back before failing.
+        return [pad + line for line in (
+            'match move v {', '    .%s(x) => {' % variant, '        let result = try into_%d(buf, mut r, mut c, mut x)' % t,
+            '        v = .%s(x)' % variant, '        result?', '    }', '    other => {', '        v = other',
+            '        v = ' + fresh, '    }', '}')]
+
+    def into_header(self, i):
+        return 'fn into_%d(buf: [u8], mut r: Reader, mut c: Ctx, mut v: %s) fails { Error } {' % (i, self.type_of(i))
+
     def emit(self, out):
+        self.owned = {}
         for i in range(len(self.s.types)):
             kind = self.kind(i)
             getattr(self, {'INTEGER': 'integer', 'ENUMERATED': 'enumerated', 'NULL': 'null', 'SEQUENCE': 'sequence',
@@ -81,8 +194,8 @@ class Typed:
     def header(self, i, buf=True):
         t = self.type_of(i)
         return ('fn dec_%d(buf: [u8], mut r: Reader, mut c: Ctx) -> %s fails { Error } {' % (i, t),
-                'fn enc_%d(v: %s, data: [u8], mut w: Writer) fails { Error } {' % (i, t),
-                'fn dump_%d(v: %s, data: [u8], mut out: std.bytes.Bytes) fails { Error } {' % (i, t))
+                'fn enc_%d(v: %s, input: [u8], extra: [u8], mut w: Writer) fails { Error } {' % (i, t),
+                'fn dump_%d(v: %s, input: [u8], extra: [u8], mut out: std.bytes.Bytes) fails { Error } {' % (i, t))
 
     def integer(self, out, i):
         _, flags, lb, ub, _, _, _, _ = self.s.types[i]
@@ -146,7 +259,7 @@ class Typed:
             out.append('    dec_long_str(buf, mut r, mut c, %d)?' % unit)
         out.append('}')
 
-        out += [enc, '    let bytes = str_bytes(v, data)?', '    let n: u64 = v.n.to_u64()',
+        out += [enc, '    let bytes = str_bytes(v, input, extra)?', '    let n: u64 = v.n.to_u64()',
                 '    if n > bytes.len() * %d {' % (8 // unit), '        fail .BadValue', '    }']
         low = 'n >= %d' % lb if lb else ''
         high = 'n <= %d' % ub if bounded else ''
@@ -167,7 +280,7 @@ class Typed:
         else:
             out.append('    ' + write_long)
         out.append('}')
-        out += [dump, '    push_hex(mut out, str_bytes(v, data)?)']
+        out += [dump, '    push_hex(mut out, str_bytes(v, input, extra)?)']
         if bits:
             out += ['    out.push_str("/")', '    out.push_u64(v.n.to_u64())']
         out.append('}')
@@ -210,6 +323,38 @@ class Typed:
             out += ['    if extended {', '        skip_additions(buf, mut r)?', '    }']
         out.append('    %s { %s }' % (name, ', '.join('%s: f%d' % (f, n) for n, f in enumerate(idents))))
         out.append('}')
+        if self.owns(i):
+            out.append(self.into_header(i))
+            if flags & EXT:
+                out.append('    let extended = r.bits(buf, 1)? == 1')
+            if optional:
+                out.append('    let present = r.bits(buf, %d)?' % optional)
+            seen = 0
+            for f, (_, t, opt) in zip(idents, fields):
+                is_open = self.kind(t) == 'OPEN_TYPE'
+                key = ('v.' + idents[key_at] if integer_key else 'NONE.to_u64()') if is_open else None
+                fresh = 'open_%d(buf, mut r, mut c, %s)?' % (t, key) if is_open else 'dec_%d(buf, mut r, mut c)?' % t
+                into = ('open_into_%d(buf, mut r, mut c, %s, mut {})' % (t, key) if is_open
+                        else 'into_%d(buf, mut r, mut c, mut {})' % t)
+                pad = '    '
+                if opt:
+                    seen += 1
+                    out.append('    if ((present >> %d) & 1) == 1 {' % (optional - seen))
+                    pad = '        '
+                if not self.owns(t):
+                    out.append(pad + 'v.%s = %s' % (f, '.Some(%s)' % fresh if opt else fresh))
+                elif opt:
+                    out += [pad + line for line in (
+                        'match move v.%s {' % f, '    .Some(x) => {', '        let result = try ' + into.format('x'),
+                        '        v.%s = .Some(x)' % f, '        result?', '    }', '    .None => {', '        v.%s = .None' % f,
+                        '        v.%s = .Some(%s)' % (f, fresh), '    }', '}')]
+                else:
+                    out.append(pad + into.format('v.' + f) + '?')
+                if opt:
+                    out += ['    } else {', '        v.%s = .None' % f, '    }']
+            if flags & EXT:
+                out += ['    if extended {', '        skip_additions(buf, mut r)?', '    }']
+            out.append('}')
 
         out.append(enc)
         if flags & EXT:
@@ -221,9 +366,9 @@ class Typed:
             assert not fields[key_at][2], 'the key field is optional'
         for f, (_, t, opt) in zip(idents, fields):
             if self.kind(t) == 'OPEN_TYPE':
-                call = 'seal_%d(%%s, %s, data, mut w)?' % (t, 'v.' + idents[key_at] if integer_key else 'NONE.to_u64()')
+                call = 'seal_%d(%%s, %s, input, extra, mut w)?' % (t, 'v.' + idents[key_at] if integer_key else 'NONE.to_u64()')
             else:
-                call = 'enc_%d(%%s, data, mut w)?' % t
+                call = 'enc_%d(%%s, input, extra, mut w)?' % t
             if opt:
                 out += ['    match v.%s {' % f, '        .Some(x) => {', '            ' + call % 'x', '        }',
                         '        .None => (),', '    }']
@@ -233,7 +378,7 @@ class Typed:
 
         out += [dump, '    out.push_str("{")', '    let first: bool = true']
         for f, (word, t, opt) in zip(idents, fields):
-            call = ['comma(mut out, mut first)', 'out.push_str("%s=")' % word, 'dump_%d(%%s, data, mut out)?' % t]
+            call = ['comma(mut out, mut first)', 'out.push_str("%s=")' % word, 'dump_%d(%%s, input, extra, mut out)?' % t]
             if opt:
                 out += ['    match v.%s {' % f, '        .Some(x) => {'] + ['            ' + (c % 'x' if '%s' in c else c) for c in call] + [
                     '        }', '        .None => (),', '    }']
@@ -272,6 +417,25 @@ class Typed:
             out.append('        _ => .%s(dec_%d(buf, mut r, mut c)?),' % (variants[root - 1], alts[root - 1][1]))
             out.append('    }')
         out.append('}')
+        if self.owns(i):
+            out.append(self.into_header(i))
+            if ext:
+                out += ['    if r.bits(buf, 1)? == 1 {', '        let index: u64 = %d + r.small(buf)?' % root]
+                for n in range(root, total):
+                    out += ['        if index == %d {' % n, '            v = .%s(wrapped_%d(buf, mut r, mut c)?)' % (variants[n], alts[n][1]),
+                            '            return', '        }']
+                out += ['        let raw = dec_raw(buf, mut r, mut c)?', '        v = .Unknown { index, raw }', '        return', '    }']
+            if root == 1:
+                out += self.reuse_variant(variants[0], alts[0][1], '    ')
+            else:
+                out.append('    let index = r.constrained(buf, %d)?' % (root - 1))
+                out.append('    match index {')
+                for n in range(root):
+                    out.append('        %s => {' % (n if n < root - 1 else '_'))
+                    out += self.reuse_variant(variants[n], alts[n][1], '            ')
+                    out.append('        }')
+                out.append('    }')
+            out.append('}')
 
         out += [enc, '    match v {']
         for n, (variant, (_, t, _)) in enumerate(zip(variants, alts)):
@@ -279,23 +443,23 @@ class Typed:
             if n < root:
                 if ext:
                     out.append('            w.bits(0, 1)')
-                out += ['            w.constrained(%d, %d)?' % (n, root - 1), '            enc_%d(x, data, mut w)?' % t]
+                out += ['            w.constrained(%d, %d)?' % (n, root - 1), '            enc_%d(x, input, extra, mut w)?' % t]
             else:
                 out += ['            w.bits(1, 1)', '            w.small(%d)?' % (n - root), '            let start = w.begin_open()',
-                        '            enc_%d(x, data, mut w)?' % t, '            w.end_open(start)']
+                        '            enc_%d(x, input, extra, mut w)?' % t, '            w.end_open(start)']
             out.append('        }')
         if ext:
             out += ['        .Unknown { index, raw } => {', '            if index < %d {' % total, '                fail .BadValue',
                     '            }', '            w.bits(1, 1)', '            w.small(index - %d)?' % root,
-                    '            enc_raw(raw, data, mut w)?', '        }']
+                    '            enc_raw(raw, input, extra, mut w)?', '        }']
         out += ['    }', '}']
 
         out += [dump, '    match v {']
         for variant, (word, t, _) in zip(variants, alts):
             out += ['        .%s(x) => {' % variant, '            out.push_str("{%s=")' % word,
-                    '            dump_%d(x, data, mut out)?' % t, '            out.push_str("}")', '        }']
+                    '            dump_%d(x, input, extra, mut out)?' % t, '            out.push_str("}")', '        }']
         if ext:
-            out += ['        .Unknown { raw, .. } => dump_raw(raw, data, mut out)?,']
+            out += ['        .Unknown { raw, .. } => dump_raw(raw, input, extra, mut out)?,']
         out += ['    }', '}']
 
     def sequence_of(self, out, i):
@@ -311,6 +475,14 @@ class Typed:
             out.append('    let n: u64 = ' + root)
         out += ['    c.take(n)?', '    let out: Vec<%s> = Vec.with_capacity(n)' % self.type_of(elem),
                 '    for _i in 0..n {', '        out.push(dec_%d(buf, mut r, mut c)?)' % elem, '    }', '    out', '}']
+        out += [self.into_header(i)] + out_count(root, ext) + ['    c.take(n)?']
+        if self.owns(elem):
+            out += ['    if v.len() > n {', '        v.truncate(n)', '    }', '    let have = v.len()', '    v.reserve(n - have)',
+                    '    for i in 0..have {', '        into_%d(buf, mut r, mut c, mut v[i])?' % elem, '    }',
+                    '    for _i in have..n {']
+        else:
+            out += ['    v.clear()', '    v.reserve(n)', '    for _i in 0..n {']
+        out += ['        v.push(dec_%d(buf, mut r, mut c)?)' % elem, '    }', '}']
 
         out += [enc, '    let n: u64 = v.len()']
         low = 'n >= %d' % lb if lb else ''
@@ -327,10 +499,40 @@ class Typed:
             out += ['    if in_root {', '        w.constrained(n - %d, %d)?' % (lb, ub - lb), '    } else {', '        enc_count(mut w, n)?', '    }']
         else:
             out.append('    enc_count(mut w, n)?')
-        out += ['    for i in 0..n {', '        enc_%d(v[i], data, mut w)?' % elem, '    }', '}']
+        out += ['    for i in 0..n {', '        enc_%d(v[i], input, extra, mut w)?' % elem, '    }', '}']
 
         out += [dump, '    out.push_str("{")', '    for i in 0..v.len() {', '        if i > 0 {', '            out.push_str(",")', '        }',
-                '        dump_%d(v[i], data, mut out)?' % elem, '    }', '    out.push_str("}")', '}']
+                '        dump_%d(v[i], input, extra, mut out)?' % elem, '    }', '    out.push_str("}")', '}']
+
+    def opener(self, out, i, rows, into):
+        """open_N reads an open type's length and then its contents; open_into_N does so in place."""
+        t = self.names[i]
+        if into:
+            out.append('fn open_into_%d(buf: [u8], mut r: Reader, mut c: Ctx, key: u64, mut v: %s) fails { Error } {' % (i, t))
+        else:
+            out.append('fn open_%d(buf: [u8], mut r: Reader, mut c: Ctx, key: u64) -> %s fails { Error } {' % (i, t))
+        raw = '.Unknown(dec_raw(buf, mut r, mut c)?)'
+        if not rows:
+            out += ['    ' + raw, '}']
+            return
+
+        def body(source, reader, pad):
+            if into:
+                return [pad + 'body_into_%d(%s, mut %s, mut c, key, mut v)?' % (i, source, reader)]
+            return [pad + 'let value = body_%d(%s, mut %s, mut c, key)?' % (i, source, reader)]
+
+        keys = ' | '.join(str(k) for k, _ in rows)
+        out += ['    let known: bool = match key {', '        %s => true,' % keys, '        _ => false,', '    }', '    if !known {']
+        out += ['        v = ' + raw, '        return', '    }'] if into else ['        return ' + raw, '    }']
+        out += ['    let l = r.length(buf)?', '    if !l.more {', '        if l.n == 0 {', '            fail .BadLength', '        }',
+                '        if l.n * 8 > r.end - r.pos {', '            fail .Truncated', '        }',
+                '        let start = r.pos', '        let inner = Reader { pos: start, end: start + l.n * 8 }']
+        out += body('buf', 'inner', '        ')
+        out += ['        check_used(inner, start)?', '        r.pos = start + l.n * 8', '        return' if into else '        return value', '    }',
+                '    let joined = join_fragments(buf, mut r, l.n)?', '    let base = c.base', '    c.base = c.input + c.data.len()',
+                '    c.data.push_bytes(joined)', '    let inner = Reader { pos: 0, end: joined.len() * 8 }']
+        out += body('joined', 'inner', '    ')
+        out += ['    check_used(inner, 0)?', '    c.base = base'] + ([] if into else ['    value']) + ['}']
 
     def open_type(self, out, i):
         name = self.names[i]
@@ -347,40 +549,35 @@ class Typed:
         out += ['        %d => .%s(dec_%d(buf, mut r, mut c)?),' % (key, self.variant(target, key), target) for key, target in rows]
         out += ['        _ => fail .BadValue,', '    }', '}']
 
-        out.append('fn open_%d(buf: [u8], mut r: Reader, mut c: Ctx, key: u64) -> %s fails { Error } {' % (i, t))
-        if rows:
-            keys = ' | '.join(str(k) for k, _ in rows)
-            out += ['    let known: bool = match key {', '        %s => true,' % keys, '        _ => false,', '    }']
-            out += ['    if !known {', '        return .Unknown(dec_raw(buf, mut r, mut c)?)', '    }']
-            out += ['    let l = r.length(buf)?', '    if !l.more {', '        if l.n == 0 {', '            fail .BadLength', '        }',
-                    '        if l.n * 8 > r.end - r.pos {', '            fail .Truncated', '        }',
-                    '        let start = r.pos', '        let inner = Reader { pos: start, end: start + l.n * 8 }',
-                    '        let value = body_%d(buf, mut inner, mut c, key)?' % i, '        check_used(inner, start)?',
-                    '        r.pos = start + l.n * 8', '        return value', '    }',
-                    '    let joined = join_fragments(buf, mut r, l.n)?', '    let base = c.base', '    c.base = c.data.len()',
-                    '    c.data.push_bytes(joined)', '    let inner = Reader { pos: 0, end: joined.len() * 8 }',
-                    '    let value = body_%d(joined, mut inner, mut c, key)?' % i, '    check_used(inner, 0)?', '    c.base = base', '    value', '}']
-        else:
-            out += ['    .Unknown(dec_raw(buf, mut r, mut c)?)', '}']
+        self.opener(out, i, rows, False)
+        if self.owns(i):
+            out.append('fn body_into_%d(buf: [u8], mut r: Reader, mut c: Ctx, key: u64, mut v: %s) fails { Error } {' % (i, t))
+            out.append('    match key {')
+            for key, target in rows:
+                out.append('        %d => {' % key)
+                out += self.reuse_variant(self.variant(target, key), target, '            ')
+                out.append('        }')
+            out += ['        _ => fail .BadValue,', '    }', '}']
+            self.opener(out, i, rows, True)
 
         # Write the open type, whose variant must be the one `key` selects.
-        out.append('fn seal_%d(v: %s, key: u64, data: [u8], mut w: Writer) fails { Error } {' % (i, t))
+        out.append('fn seal_%d(v: %s, key: u64, input: [u8], extra: [u8], mut w: Writer) fails { Error } {' % (i, t))
         out.append('    match v {')
         for key, target in rows:
             out += ['        .%s(x) => {' % self.variant(target, key), '            if key != %d {' % key, '                fail .BadValue',
-                    '            }', '            let start = w.begin_open()', '            enc_%d(x, data, mut w)?' % target,
+                    '            }', '            let start = w.begin_open()', '            enc_%d(x, input, extra, mut w)?' % target,
                     '            w.end_open(start)', '        }']
         out.append('        .Unknown(raw) => {')
         if rows:
             out += ['            match key {', '                %s => fail .BadValue,' % ' | '.join(str(k) for k, _ in rows),
                     '                _ => (),', '            }']
-        out += ['            enc_raw(raw, data, mut w)?', '        }', '    }', '}']
-        out.append('fn dump_%d(v: %s, data: [u8], mut out: std.bytes.Bytes) fails { Error } {' % (i, t))
+        out += ['            enc_raw(raw, input, extra, mut w)?', '        }', '    }', '}']
+        out.append('fn dump_%d(v: %s, input: [u8], extra: [u8], mut out: std.bytes.Bytes) fails { Error } {' % (i, t))
         out.append('    match v {')
         for key, target in rows:
             out += ['        .%s(x) => {' % self.variant(target, key), '            out.push_str("{")',
-                    '            dump_%d(x, data, mut out)?' % target, '            out.push_str("}")', '        }']
-        out += ['        .Unknown(raw) => dump_raw(raw, data, mut out)?,', '    }', '}']
+                    '            dump_%d(x, input, extra, mut out)?' % target, '            out.push_str("}")', '        }']
+        out += ['        .Unknown(raw) => dump_raw(raw, input, extra, mut out)?,', '    }', '}']
 
 
 def main():
@@ -397,7 +594,7 @@ def main():
     for t in wrapped:
         out += ['fn wrapped_%d(buf: [u8], mut r: Reader, mut c: Ctx) -> %s fails { Error } {' % (t, typed.type_of(t)),
                 '    let l = r.length(buf)?', '    if l.more {',
-                '        let joined = join_fragments(buf, mut r, l.n)?', '        let base = c.base', '        c.base = c.data.len()',
+                '        let joined = join_fragments(buf, mut r, l.n)?', '        let base = c.base', '        c.base = c.input + c.data.len()',
                 '        c.data.push_bytes(joined)', '        let inner = Reader { pos: 0, end: joined.len() * 8 }',
                 '        let value = dec_%d(joined, mut inner, mut c)?' % t, '        check_used(inner, 0)?', '        c.base = base',
                 '        return value', '    }',
@@ -407,26 +604,7 @@ def main():
                 '    r.pos = start + l.n * 8', '    value', '}']
     out += ['fn enc_count(mut w: Writer, n: u64) fails { Error } {', '    if n >= FRAGMENT {', '        fail .Unsupported', '    }',
             '    w.align()', '    if n < 128 {', '        w.bits(n, 8)', '    } else {', '        w.bits(32768 | n, 16)', '    }', '}']
-    out += ['', '/// A decoded S1AP-PDU. Strings in `pdu` point into `data`.', 'pub struct Message {', '    pdu: %s' % name,
-            '    data: Vec<u8>', '}', '',
-            '/// Decode one S1AP-PDU, which must fill `buf`.',
-            'pub fn decode_message(buf: [u8]) -> Message fails { Error } {',
-            '    if buf.len() > 16777216 {', '        fail .TooBig', '    }',
-            '    let c = Ctx { data: Vec.with_capacity(buf.len() + 32), base: 0, budget: MAX_NODES }',
-            '    c.data.push_bytes(buf)',
-            '    let r = Reader { pos: 0, end: buf.len() * 8 }',
-            '    let pdu = dec_%d(buf, mut r, mut c)?' % top,
-            '    if r.end - r.pos >= 8 {', '        fail .BadLength', '    }',
-            '    let Ctx { data, .. } = move c', '    Message { pdu, data }', '}', '',
-            '/// Encode `m` appended to `out`.',
-            '/// Extension additions skipped by `decode_message` are not written back.',
-            'pub fn encode_message(m: Message, mut out: std.bytes.Bytes) fails { Error } {',
-            '    let w = Writer { out: Vec.with_capacity(m.data.len() + 16), used: 0 }',
-            '    enc_%d(m.pdu, m.data, mut w)?' % top,
-            '    out.push_bytes(w.out.view_of())', '}', '',
-            '/// The text form that s1ap-tool prints.',
-            'pub fn dump_message(m: Message, mut out: std.bytes.Bytes) fails { Error } {',
-            '    dump_%d(m.pdu, m.data, mut out)?' % top, '}']
+    out += TOP.replace('@PDU', name).replace('@TOP', str(top)).split('\n')
     with open(sys.argv[1], 'w') as f:
         f.write('\n'.join(out) + '\n')
     print('lines %d, structs and enums %d' % (len(out), len(typed.names)))

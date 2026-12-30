@@ -2,7 +2,8 @@ namespace s1ap_tool
 
 // Reads one hex-encoded S1AP-PDU per line and prints, for each line,
 // "ok <re-encoded hex> <value>" or "err <reason>". tests/diff.py drives it.
-// With the argument "typed" it uses the generated types instead of the tree.
+// With the argument "typed" it uses the generated types instead of the tree, and
+// with "reuse" it also decodes every line into the same message.
 
 fn nibble(c: u8) -> u8 fails { s1ap.Error } {
     if c >= 48 && c <= 57 {
@@ -103,16 +104,27 @@ fn handle(line: str, mut pdu: s1ap.Pdu, mut out: std.bytes.Bytes) fails { s1ap.E
     dump(pdu, 0, mut out)
 }
 
-fn handle_typed(line: str, mut out: std.bytes.Bytes) fails { s1ap.Error } {
-    let message = s1ap.decode_message(unhex(line)?)?
+fn print_typed(message: s1ap.Message, input: [u8], mut out: std.bytes.Bytes) fails { s1ap.Error } {
     let wire: std.bytes.Bytes = std.bytes.Bytes.new()
-    s1ap.encode_message(message, mut wire)?
+    s1ap.encode_message(message, input, mut wire)?
     let text: std.bytes.Bytes = std.bytes.Bytes.new()
-    s1ap.dump_message(message, mut text)?
+    s1ap.dump_message(message, input, mut text)?
     out.push_str("ok ")
     push_hex(mut out, wire.view_of())
     out.push_str(" ")
     out.push_bytes(text.view_of())
+}
+
+fn handle_typed(line: str, mut out: std.bytes.Bytes) fails { s1ap.Error } {
+    let input = unhex(line)?
+    let message = s1ap.decode_message(input)?
+    print_typed(message, input, mut out)?
+}
+
+fn handle_reuse(line: str, mut message: s1ap.Message, mut out: std.bytes.Bytes) fails { s1ap.Error } {
+    let input = unhex(line)?
+    s1ap.decode_into(input, mut message)?
+    print_typed(message, input, mut out)?
 }
 
 pub fn main() fails { std.sys.IoError, std.Malformed } {
@@ -122,9 +134,13 @@ pub fn main() fails { std.sys.IoError, std.Malformed } {
         let out: std.bytes.Bytes = std.bytes.Bytes.new()
         let args = std.os.args()
         let typed: bool = args.len() > 0 && args[0] == "typed"
+        let reuse: bool = args.len() > 0 && args[0] == "reuse"
+        let message = s1ap.Message.new()
         for line in text.lines() {
             try {
-                if typed {
+                if reuse {
+                    handle_reuse(line, mut message, mut out)?
+                } else if typed {
                     handle_typed(line, mut out)?
                 } else {
                     handle(line, mut pdu, mut out)?
