@@ -1,0 +1,106 @@
+namespace s1ap_bench
+
+// s1ap-bench decode|encode|decode-typed|encode-typed ITERATIONS HEX
+// Prints nanoseconds per call in the fastest of three loops, after a warm-up loop:
+// the same method as oxirush-s1ap's `compare` program.
+
+fn nibble(c: u8) -> u8 {
+    if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 { c - 87 } else { 0 }
+}
+
+fn unhex(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len() / 2)
+    let i: u64 = 0
+    while i + 1 < s.len() {
+        out.push((nibble(s.byte(i)) << 4) | nibble(s.byte(i + 1)))
+        i += 2
+    }
+    out
+}
+
+fn run(encode: bool, input: [u8], n: u64, mut pdu: s1ap.Pdu, mut out: std.bytes.Bytes) -> u64 fails { s1ap.Error } {
+    let sink: u64 = 0
+    for _i in 0..n {
+        if encode {
+            out.clear()
+            s1ap.encode(pdu, mut out)?
+            sink += out.len()
+        } else {
+            s1ap.decode(input, mut pdu)?
+            sink += pdu.nodes.len()
+        }
+    }
+    sink
+}
+
+fn measure(encode: bool, n: u64, input: [u8]) -> u64 fails { s1ap.Error } {
+    let pdu = s1ap.Pdu.new()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536)
+    s1ap.decode(input, mut pdu)?
+    s1ap.encode(pdu, mut out)?
+    if out.view_of() != input {
+        fail .BadValue
+    }
+    run(encode, input, n, mut pdu, mut out)?.black_box()
+    let fastest: u64 = std.u64.MAX
+    for _r in 0..3 {
+        let t0: u64 = std.perf.now_ns()
+        run(encode, input, n, mut pdu, mut out)?.black_box()
+        let el: u64 = std.perf.now_ns() - t0
+        if el < fastest {
+            fastest = el
+        }
+    }
+    fastest / n
+}
+
+fn run_typed(encode: bool, input: [u8], n: u64, message: s1ap.Message, mut out: std.bytes.Bytes) -> u64 fails { s1ap.Error } {
+    let sink: u64 = 0
+    for _i in 0..n {
+        if encode {
+            out.clear()
+            s1ap.encode_message(message, mut out)?
+            sink += out.len()
+        } else {
+            let decoded = s1ap.decode_message(input)?
+            sink += decoded.data.len()
+        }
+    }
+    sink
+}
+
+fn measure_typed(encode: bool, n: u64, input: [u8]) -> u64 fails { s1ap.Error } {
+    let message = s1ap.decode_message(input)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536)
+    s1ap.encode_message(message, mut out)?
+    if out.view_of() != input {
+        fail .BadValue
+    }
+    run_typed(encode, input, n, message, mut out)?.black_box()
+    let fastest: u64 = std.u64.MAX
+    for _r in 0..3 {
+        let t0: u64 = std.perf.now_ns()
+        run_typed(encode, input, n, message, mut out)?.black_box()
+        let el: u64 = std.perf.now_ns() - t0
+        if el < fastest {
+            fastest = el
+        }
+    }
+    fastest / n
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 3 {
+            std.sys.Stdio.eprintln("usage: s1ap-bench decode|encode|decode-typed|encode-typed ITERATIONS HEX")
+            return
+        }
+        let n = std.num.parse_u64(args[1]) catch { _ => 1000 }
+        let input = unhex(args[2])
+        let encode = args[0] == "encode" || args[0] == "encode-typed"
+        let typed = args[0] == "decode-typed" || args[0] == "encode-typed"
+        let ns = if typed { measure_typed(encode, n, input) catch { _ => 0 } } else { measure(encode, n, input) catch { _ => 0 } }
+        std.sys.Stdio.write_out("$ns\n")?
+    }
+}

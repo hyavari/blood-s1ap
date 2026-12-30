@@ -1,0 +1,6 @@
+.blood/
+__pycache__/
+*.bin
+*.txt
+.venv/
+s1ap/typed.blood

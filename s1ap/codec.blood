@@ -1,0 +1,882 @@
+namespace s1ap
+
+// S1AP (3GPP TS 36.413) in aligned PER (ITU-T X.691), driven by the tables in
+// schema.blood. A decoded PDU is a tree of `Node`s held in one list in document
+// order. `decode` builds it and `encode` writes it back.
+
+pub const NONE: u32 = 4294967295
+const MAX_DEPTH: u64 = 64
+const FRAGMENT: u64 = 16384
+/// The most nodes one PDU may decode to.
+const MAX_NODES: u64 = 1048576
+
+const F_EXT: u8 = 1
+const F_HAS_UB: u8 = 2
+
+@derive(Copy)
+pub enum Error {
+    Truncated
+    BadValue
+    BadLength
+    TooDeep
+    TooBig
+    Unsupported
+}
+
+/// One value. Constructed values own the nodes `[self + 1, end)`.
+/// `name` is the field or alternative name (NONE for list items and the root).
+/// `num` holds an integer, an enumeration index, a choice index or a bit count.
+/// `off`/`len` locate string contents in `Pdu.data`. `raw` marks an open type or
+/// an alternative this schema does not know, kept as octets.
+@derive(Copy)
+pub struct Node {
+    num: u64
+    name: u32
+    ty: u32
+    off: u32
+    len: u32
+    end: u32
+    raw: bool
+}
+
+pub struct Pdu {
+    nodes: Vec<Node>
+    data: Vec<u8>
+}
+
+pub fn Pdu.new() -> Pdu {
+    Pdu { nodes: Vec.with_capacity(256), data: Vec.with_capacity(512) }
+}
+
+fn Pdu.add(mut p: Pdu, ty: u32, name: u32) -> u64 fails { Error } {
+    let at: u64 = p.nodes.len()
+    if at >= MAX_NODES {
+        fail .TooBig
+    }
+    p.nodes.push(Node { num: 0, name, ty, off: 0, len: 0, end: (at + 1).to_u32(), raw: false })
+    at
+}
+
+fn Pdu.close(mut p: Pdu, at: u64) {
+    p.nodes[at].end = p.nodes.len().to_u32()
+}
+
+/// Bits needed to hold `v`.
+@inline(always)
+fn width(v: u64) -> u64 {
+    64 - v.leading_zeros()
+}
+
+/// Octets needed to hold `v`, at least one.
+fn octets(v: u64) -> u64 {
+    let w = width(v)
+    if w == 0 { 1 } else { (w + 7) / 8 }
+}
+
+// ---- reading ----
+
+struct Reader {
+    pos: u64
+    end: u64
+}
+
+@inline(always)
+fn Reader.bits(mut r: Reader, buf: [u8], n: u64) -> u64 fails { Error } {
+    if n > r.end - r.pos {
+        fail .Truncated
+    }
+    if n == 0 {
+        return 0
+    }
+    let used: u64 = r.pos & 7
+    let i: u64 = r.pos >> 3
+    r.pos += n
+    // Most fields are a few bits inside one octet, or whole aligned octets.
+    if used + n <= 8 {
+        return (buf[i].to_u64() >> (8 - used - n)) & ((1 << n) - 1)
+    }
+    let v: u64 = buf[i].to_u64() & (255 >> used)
+    let left: u64 = n - (8 - used)
+    while left >= 8 {
+        i += 1
+        v = (v << 8) | buf[i].to_u64()
+        left -= 8
+    }
+    if left > 0 {
+        v = (v << left) | (buf[i + 1].to_u64() >> (8 - left))
+    }
+    v
+}
+
+@inline(always)
+fn Reader.align(mut r: Reader) {
+    let next: u64 = (r.pos + 7) & 18446744073709551608
+    r.pos = if next > r.end { r.end } else { next }
+}
+
+/// Append `n` whole bits, left-justified, to `out`.
+fn Reader.take_bits(mut r: Reader, buf: [u8], n: u64, mut out: Vec<u8>) fails { Error } {
+    if n > r.end - r.pos {
+        fail .Truncated
+    }
+    let left: u64 = n
+    if (r.pos & 7) == 0 {
+        let from = r.pos >> 3
+        let whole = left >> 3
+        out.push_bytes(buf[from..from + whole])
+        r.pos += whole * 8
+        left -= whole * 8
+    } else {
+        while left >= 8 {
+            out.push(r.bits(buf, 8)?.to_u8())
+            left -= 8
+        }
+    }
+    if left > 0 {
+        let v = r.bits(buf, left)?
+        out.push((v << (8 - left)).to_u8())
+    }
+}
+
+/// X.691 11.5: a whole number in [0, max]. `max` is the range minus one, so a
+/// full 64-bit range does not overflow.
+@inline(always)
+fn Reader.constrained(mut r: Reader, buf: [u8], max: u64) -> u64 fails { Error } {
+    let v: u64 = if max == 0 {
+        0
+    } else if max < 255 {
+        r.bits(buf, width(max))?
+    } else if max == 255 {
+        r.align()
+        r.bits(buf, 8)?
+    } else if max <= 65535 {
+        r.align()
+        r.bits(buf, 16)?
+    } else {
+        let most = octets(max)
+        let n = r.bits(buf, width(most - 1))? + 1
+        if n > most {
+            fail .BadValue
+        }
+        r.align()
+        r.bits(buf, n * 8)?
+    }
+    if v > max {
+        fail .BadValue
+    }
+    v
+}
+
+/// X.691 11.9: an unconstrained length. `more` is true when a further fragment follows.
+struct Length {
+    n: u64
+    more: bool
+}
+
+@inline(always)
+fn Reader.length(mut r: Reader, buf: [u8]) -> Length fails { Error } {
+    r.align()
+    let first = r.bits(buf, 8)?
+    if first < 128 {
+        return Length { n: first, more: false }
+    }
+    if first < 192 {
+        return Length { n: ((first & 63) << 8) | r.bits(buf, 8)?, more: false }
+    }
+    let m = first & 63
+    if m < 1 || m > 4 {
+        fail .BadLength
+    }
+    Length { n: m * FRAGMENT, more: true }
+}
+
+/// X.691 11.6: a normally small non-negative whole number.
+fn Reader.small(mut r: Reader, buf: [u8]) -> u64 fails { Error } {
+    if r.bits(buf, 1)? == 0 {
+        return r.bits(buf, 6)?
+    }
+    let l = r.length(buf)?
+    if l.more || l.n == 0 || l.n > 4 {
+        fail .Unsupported
+    }
+    r.bits(buf, l.n * 8)?
+}
+
+/// Read a length-prefixed run of `unit`-bit items into `p.data`; returns the item count.
+fn Reader.unbounded(mut r: Reader, buf: [u8], unit: u64, mut p: Pdu) -> u64 fails { Error } {
+    let total: u64 = 0
+    loop () {
+        let l = r.length(buf)?
+        r.take_bits(buf, l.n * unit, mut p.data)?
+        total += l.n
+        if !l.more { break }
+        continue()
+    }
+    total
+}
+
+/// Point node `at` at the next `n` bits. When `direct`, `p.data` starts with a
+/// copy of `buf`, so whole aligned octets need no second copy.
+fn keep(buf: [u8], mut r: Reader, mut p: Pdu, at: u64, n: u64, direct: bool) fails { Error } {
+    if direct && (r.pos & 7) == 0 && (n & 7) == 0 {
+        if n > r.end - r.pos {
+            fail .Truncated
+        }
+        p.nodes[at].off = (r.pos >> 3).to_u32()
+        p.nodes[at].len = (n >> 3).to_u32()
+        r.pos += n
+    } else {
+        let start = p.data.len()
+        r.take_bits(buf, n, mut p.data)?
+        p.nodes[at].off = start.to_u32()
+        p.nodes[at].len = (p.data.len() - start).to_u32()
+    }
+}
+
+/// BIT STRING, OCTET STRING, character strings and OBJECT IDENTIFIER.
+fn read_string(buf: [u8], mut r: Reader, mut p: Pdu, at: u64, ty: u64, direct: bool) fails { Error } {
+    let kind = T_KIND[ty]
+    let flags = T_FLAGS[ty]
+    let lb = T_LB[ty]
+    let ub = T_UB[ty]
+    let bit_string = kind == K_BIT_STRING
+    let unit: u64 = if bit_string { 1 } else { 8 }
+    let extended = (flags & F_EXT) != 0 && r.bits(buf, 1)? == 1
+    if extended || (flags & F_HAS_UB) == 0 || ub >= 65536 {
+        // Fragments are not contiguous in the input, so they are always copied.
+        let start = p.data.len()
+        let count = r.unbounded(buf, unit, mut p)?
+        p.nodes[at].off = start.to_u32()
+        p.nodes[at].len = (p.data.len() - start).to_u32()
+        p.nodes[at].num = count
+        return
+    }
+    let n = lb + r.constrained(buf, ub - lb)?
+    // Only a short fixed-size string, or a short character string, is not octet-aligned.
+    let packed = if kind == K_OCTET_STRING { lb == ub && ub <= 2 } else if bit_string { lb == ub && ub <= 16 } else { lb == ub && ub * 8 <= 16 }
+    if !packed && n > 0 {
+        r.align()
+    }
+    keep(buf, mut r, mut p, at, n * unit, direct)?
+    p.nodes[at].num = n
+}
+
+/// The type the open type `ty` holds when selected by `key`, or NONE.
+@inline(always)
+fn row_type(ty: u64, key: u64) -> u64 {
+    if key < T_TOTAL[ty].to_u64() { R_TYPE[T_FIRST[ty].to_u64() + key].to_u64() } else { NONE.to_u64() }
+}
+
+/// An open type has at least one octet; a value may leave only padding unused.
+@inline(always)
+fn check_used(r: Reader, start: u64) fails { Error } {
+    if r.end - r.pos >= 8 && !(r.pos == start && r.end - start == 8) {
+        fail .BadLength
+    }
+}
+
+/// Read an open type into node `at`, decoding it as `found`, or keeping the
+/// octets when `found` is NONE. An unfragmented one is decoded where it lies.
+fn read_contents(buf: [u8], mut r: Reader, mut p: Pdu, at: u64, found: u64, name: u32, depth: u64, direct: bool) fails { Error } {
+    let l = r.length(buf)?
+    if !l.more {
+        // X.691 10.2.1: even an empty value takes one octet.
+        if l.n == 0 {
+            fail .BadLength
+        }
+        let bits = l.n * 8
+        if bits > r.end - r.pos {
+            fail .Truncated
+        }
+        if found == NONE.to_u64() {
+            p.nodes[at].raw = true
+            keep(buf, mut r, mut p, at, bits, direct)?
+        } else {
+            let start = r.pos
+            let inner = Reader { pos: start, end: start + bits }
+            read_value(buf, mut inner, mut p, found, name, depth + 1, direct)?
+            check_used(inner, start)?
+            r.pos = start + bits
+        }
+        return
+    }
+    let joined: Vec<u8> = Vec.new()
+    r.take_bits(buf, l.n * 8, mut joined)?
+    loop () {
+        let next = r.length(buf)?
+        r.take_bits(buf, next.n * 8, mut joined)?
+        if !next.more { break }
+        continue()
+    }
+    if found == NONE.to_u64() {
+        p.nodes[at].raw = true
+        p.nodes[at].off = p.data.len().to_u32()
+        p.nodes[at].len = joined.len().to_u32()
+        p.data.push_bytes(joined)
+    } else {
+        let inner = Reader { pos: 0, end: joined.len() * 8 }
+        read_value(joined, mut inner, mut p, found, name, depth + 1, false)?
+        check_used(inner, 0)?
+    }
+}
+
+fn read_sequence(buf: [u8], mut r: Reader, mut p: Pdu, ty: u64, depth: u64, direct: bool) fails { Error } {
+    let flags = T_FLAGS[ty]
+    let first = T_FIRST[ty].to_u64()
+    let total = T_TOTAL[ty].to_u64()
+    let extended = (flags & F_EXT) != 0 && r.bits(buf, 1)? == 1
+
+    let optional: u64 = T_OPT[ty].to_u64()
+    if optional > 64 {
+        fail .Unsupported
+    }
+    let present = r.bits(buf, optional)?
+    let seen: u64 = 0
+    // The field whose value selects the type of an open type field.
+    let key_field: u64 = first + T_LB[ty]
+    let key: u64 = NONE.to_u64()
+    for i in first..first + total {
+        if M_OPT[i] == 1 {
+            seen += 1
+            if ((present >> (optional - seen)) & 1) == 0 {
+                continue
+            }
+        }
+        let child = M_TYPE[i].to_u64()
+        if T_KIND[child] == K_OPEN_TYPE {
+            let at = p.add(child.to_u32(), M_NAME[i])?
+            read_contents(buf, mut r, mut p, at, row_type(child, key), NONE, depth, direct)?
+            p.close(at)
+        } else {
+            let at = p.nodes.len()
+            read_value(buf, mut r, mut p, child, M_NAME[i], depth + 1, direct)?
+            if i == key_field {
+                key = p.nodes[at].num
+            }
+        }
+    }
+    if extended {
+        // Additions from a newer release: skip them.
+        let n: u64 = if r.bits(buf, 1)? == 0 { r.bits(buf, 6)? + 1 } else { fail .Unsupported }
+        let bitmap = r.bits(buf, n)?
+        for i in 0..n {
+            if ((bitmap >> (n - 1 - i)) & 1) == 1 {
+                skip_open(buf, mut r)?
+            }
+        }
+    }
+}
+
+fn skip_open(buf: [u8], mut r: Reader) fails { Error } {
+    loop () {
+        let l = r.length(buf)?
+        if l.n * 8 > r.end - r.pos {
+            fail .Truncated
+        }
+        r.pos += l.n * 8
+        if !l.more { break }
+        continue()
+    }
+}
+
+fn read_value(buf: [u8], mut r: Reader, mut p: Pdu, ty: u64, name: u32, depth: u64, direct: bool) fails { Error } {
+    if depth > MAX_DEPTH {
+        fail .TooDeep
+    }
+    let at = p.add(ty.to_u32(), name)?
+    let kind = T_KIND[ty]
+    let flags = T_FLAGS[ty]
+    let lb = T_LB[ty]
+    let ub = T_UB[ty]
+    let extensible = (flags & F_EXT) != 0
+    if kind == K_INTEGER {
+        if extensible && r.bits(buf, 1)? == 1 {
+            let l = r.length(buf)?
+            if l.more || l.n == 0 || l.n > 8 {
+                fail .Unsupported
+            }
+            let first = r.bits(buf, 8)?
+            // Negative values are not used by S1AP.
+            if first >= 128 {
+                fail .Unsupported
+            }
+            let rest = r.bits(buf, (l.n - 1) * 8)?
+            p.nodes[at].num = if l.n == 1 { first } else { (first << ((l.n - 1) * 8)) | rest }
+        } else {
+            if (flags & F_HAS_UB) == 0 {
+                fail .Unsupported
+            }
+            p.nodes[at].num = lb + r.constrained(buf, ub - lb)?
+        }
+    } else if kind == K_ENUMERATED {
+        let root = T_ROOT[ty].to_u64()
+        if extensible && r.bits(buf, 1)? == 1 {
+            p.nodes[at].num = root + r.small(buf)?
+        } else {
+            p.nodes[at].num = r.constrained(buf, root - 1)?
+        }
+    } else if kind == K_BIT_STRING || kind == K_OCTET_STRING || kind == K_PRINTABLESTRING || kind == K_VISIBLESTRING || kind == K_OBJECT_IDENTIFIER {
+        read_string(buf, mut r, mut p, at, ty, direct)?
+    } else if kind == K_SEQUENCE {
+        read_sequence(buf, mut r, mut p, ty, depth, direct)?
+    } else if kind == K_SEQUENCE_OF {
+        let extended = extensible && r.bits(buf, 1)? == 1
+        let n: u64 = if extended || (flags & F_HAS_UB) == 0 || ub >= 65536 {
+            let l = r.length(buf)?
+            if l.more {
+                fail .Unsupported
+            }
+            l.n
+        } else {
+            lb + r.constrained(buf, ub - lb)?
+        }
+        let child = T_FIRST[ty].to_u64()
+        for _i in 0..n {
+            read_value(buf, mut r, mut p, child, NONE, depth + 1, direct)?
+        }
+        p.nodes[at].num = n
+    } else if kind == K_CHOICE {
+        let first = T_FIRST[ty].to_u64()
+        let root = T_ROOT[ty].to_u64()
+        let extended = extensible && r.bits(buf, 1)? == 1
+        let index: u64 = if extended { root + r.small(buf)? } else { r.constrained(buf, root - 1)? }
+        p.nodes[at].num = index
+        if extended {
+            let known = index < T_TOTAL[ty].to_u64()
+            let found: u64 = if known { M_TYPE[first + index].to_u64() } else { NONE.to_u64() }
+            let name: u32 = if known { M_NAME[first + index] } else { NONE }
+            read_contents(buf, mut r, mut p, at, found, name, depth, direct)?
+        } else {
+            read_value(buf, mut r, mut p, M_TYPE[first + index].to_u64(), M_NAME[first + index], depth + 1, direct)?
+        }
+    } else if kind != K_NULL {
+        fail .Unsupported
+    }
+    p.close(at)
+}
+
+/// Decode one S1AP-PDU into `p`, replacing its contents. The PDU must fill `buf`.
+/// On failure `p` holds a partial tree and must not be read.
+pub fn decode(buf: [u8], mut p: Pdu) fails { Error } {
+    p.nodes.clear()
+    p.data.clear()
+    if buf.len() > 16777216 {
+        fail .TooBig
+    }
+    // Strings and raw contents point into this copy.
+    p.data.push_bytes(buf)
+    let r = Reader { pos: 0, end: buf.len() * 8 }
+    read_value(buf, mut r, mut p, TOP.to_u64(), NONE, 0, true)?
+    if r.end - r.pos >= 8 {
+        fail .BadLength
+    }
+}
+
+// ---- writing ----
+
+struct Writer {
+    out: Vec<u8>
+    used: u64
+}
+
+
+
+/// Write the low `n` bits of `v`, most significant first.
+@inline(always)
+fn Writer.bits(mut w: Writer, v: u64, n: u64) {
+    if w.used + n <= 8 && n > 0 && w.used > 0 {
+        let at = w.out.len() - 1
+        w.out[at] = w.out[at] | ((v & ((1 << n) - 1)) << (8 - w.used - n)).to_u8()
+        w.used = (w.used + n) & 7
+        return
+    }
+    let left: u64 = n
+    while left > 0 {
+        if w.used == 0 {
+            if left >= 8 {
+                w.out.push(((v >> (left - 8)) & 255).to_u8())
+                left -= 8
+                continue
+            }
+            w.out.push(0)
+        }
+        let room: u64 = 8 - w.used
+        let take: u64 = if left < room { left } else { room }
+        let chunk: u64 = (v >> (left - take)) & ((1 << take) - 1)
+        let at = w.out.len() - 1
+        w.out[at] = w.out[at] | (chunk << (room - take)).to_u8()
+        w.used = (w.used + take) & 7
+        left -= take
+    }
+}
+
+@inline(always)
+fn Writer.align(mut w: Writer) {
+    w.used = 0
+}
+
+/// Write `n` bits from the left-justified octets `data[from..]`.
+fn Writer.put_bits(mut w: Writer, data: [u8], from: u64, n: u64) {
+    let i: u64 = from
+    let left: u64 = n
+    if w.used == 0 {
+        let whole = left >> 3
+        w.out.push_bytes(data[i..i + whole])
+        i += whole
+        left -= whole * 8
+    } else {
+        while left >= 8 {
+            w.bits(data[i].to_u64(), 8)
+            i += 1
+            left -= 8
+        }
+    }
+    if left > 0 {
+        w.bits(data[i].to_u64() >> (8 - left), left)
+    }
+}
+
+@inline(always)
+fn Writer.constrained(mut w: Writer, v: u64, max: u64) fails { Error } {
+    if v > max {
+        fail .BadValue
+    }
+    if max == 0 {
+        return
+    }
+    if max < 255 {
+        w.bits(v, width(max))
+    } else if max == 255 {
+        w.align()
+        w.bits(v, 8)
+    } else if max <= 65535 {
+        w.align()
+        w.bits(v, 16)
+    } else {
+        let n = octets(v)
+        w.bits(n - 1, width(octets(max) - 1))
+        w.align()
+        w.bits(v, n * 8)
+    }
+}
+
+/// Write a length-prefixed run of `count` items of `unit` bits, fragmenting from 16K.
+fn Writer.unbounded(mut w: Writer, data: [u8], from: u64, count: u64, unit: u64) {
+    let done: u64 = 0
+    loop () {
+        let left = count - done
+        w.align()
+        if left < 128 {
+            w.bits(left, 8)
+            w.put_bits(data, from + done * unit / 8, left * unit)
+            break
+        }
+        if left < FRAGMENT {
+            w.bits(32768 | left, 16)
+            w.put_bits(data, from + done * unit / 8, left * unit)
+            break
+        }
+        let m: u64 = if left / FRAGMENT > 4 { 4 } else { left / FRAGMENT }
+        w.bits(192 | m, 8)
+        w.put_bits(data, from + done * unit / 8, m * FRAGMENT * unit)
+        done += m * FRAGMENT
+        continue()
+    }
+}
+
+fn Writer.small(mut w: Writer, v: u64) fails { Error } {
+    // The decoder reads at most four octets.
+    if v > 4294967295 {
+        fail .BadValue
+    }
+    if v < 64 {
+        w.bits(v, 7)
+    } else {
+        let n = octets(v)
+        w.bits(1, 1)
+        w.align()
+        w.bits(n, 8)
+        w.bits(v, n * 8)
+    }
+}
+
+/// Start an open type, leaving one octet for its length. Returns where its contents start.
+fn Writer.begin_open(mut w: Writer) -> u64 {
+    w.align()
+    w.out.push(0)
+    w.out.len()
+}
+
+/// Put the length of the open type that began at `start` in front of its contents.
+fn Writer.end_open(mut w: Writer, start: u64) {
+    w.align()
+    if w.out.len() == start {
+        w.out.push(0)
+    }
+    let n = w.out.len() - start
+    if n < 128 {
+        w.out[start - 1] = n.to_u8()
+    } else if n < FRAGMENT {
+        // The length takes two octets: move the contents up by one.
+        w.out.push(0)
+        let i: u64 = w.out.len() - 1
+        while i > start {
+            w.out[i] = w.out[i - 1]
+            i -= 1
+        }
+        w.out[start - 1] = (128 | (n >> 8)).to_u8()
+        w.out[start] = (n & 255).to_u8()
+    } else {
+        let contents: Vec<u8> = Vec.with_capacity(n)
+        contents.push_bytes(w.out.view_of()[start..start + n])
+        w.out.truncate(start - 1)
+        w.unbounded(contents, 0, n, 8)
+    }
+}
+
+fn write_string(p: Pdu, at: u64, mut w: Writer) fails { Error } {
+    let node = p.nodes[at]
+    let ty = node.ty.to_u64()
+    let kind = T_KIND[ty]
+    let flags = T_FLAGS[ty]
+    let lb = T_LB[ty]
+    let ub = T_UB[ty]
+    let bit_string = kind == K_BIT_STRING
+    let unit: u64 = if bit_string { 1 } else { 8 }
+    let count: u64 = if bit_string { node.num } else { node.len.to_u64() }
+    let from = node.off.to_u64()
+    if from + node.len.to_u64() > p.data.len() || count > node.len.to_u64() * (8 / unit) {
+        fail .BadValue
+    }
+    let bounded = (flags & F_HAS_UB) != 0
+    let in_root = count >= lb && (!bounded || count <= ub)
+    if (flags & F_EXT) != 0 {
+        w.bits(if in_root { 0 } else { 1 }, 1)
+    } else if !in_root {
+        fail .BadValue
+    }
+    if !in_root || !bounded || ub >= 65536 {
+        w.unbounded(p.data, from, count, unit)
+        return
+    }
+    w.constrained(count - lb, ub - lb)?
+    let packed = if kind == K_OCTET_STRING { lb == ub && ub <= 2 } else if bit_string { lb == ub && ub <= 16 } else { lb == ub && ub * 8 <= 16 }
+    if !packed && count > 0 {
+        w.align()
+    }
+    w.put_bits(p.data, from, count * unit)
+}
+
+/// The end of the subtree at `at`, checked so a hand-built tree cannot loop.
+fn end_of(p: Pdu, at: u64) -> u64 fails { Error } {
+    if at >= p.nodes.len() {
+        fail .BadValue
+    }
+    let end = p.nodes[at].end.to_u64()
+    if end <= at || end > p.nodes.len() {
+        fail .BadValue
+    }
+    end
+}
+
+fn write_raw(p: Pdu, at: u64, mut w: Writer) fails { Error } {
+    let node = p.nodes[at]
+    let from = node.off.to_u64()
+    if from + node.len.to_u64() > p.data.len() {
+        fail .BadValue
+    }
+    w.unbounded(p.data, from, node.len.to_u64(), 8)
+}
+
+/// Write the open type at `at`, which must hold a value of type `expected`,
+/// or raw octets when the schema has no type for its key (`expected` is NONE).
+fn write_open(p: Pdu, at: u64, mut w: Writer, expected: u64, depth: u64) fails { Error } {
+    let end = end_of(p, at)?
+    if p.nodes[at].raw {
+        if expected != NONE.to_u64() || p.nodes[at].len == 0 || end != at + 1 {
+            fail .BadValue
+        }
+        write_raw(p, at, mut w)?
+    } else {
+        if expected == NONE.to_u64() || at + 1 >= end || end_of(p, at + 1)? != end || p.nodes[at + 1].ty.to_u64() != expected {
+            fail .BadValue
+        }
+        let start = w.begin_open()
+        write_value(p, at + 1, mut w, expected, depth + 1)?
+        w.end_open(start)
+    }
+}
+
+fn write_sequence(p: Pdu, at: u64, mut w: Writer, depth: u64) fails { Error } {
+    let ty = p.nodes[at].ty.to_u64()
+    let first = T_FIRST[ty].to_u64()
+    let total = T_TOTAL[ty].to_u64()
+    let end = end_of(p, at)?
+    if (T_FLAGS[ty] & F_EXT) != 0 {
+        w.bits(0, 1)
+    }
+    // Children are the present fields, in schema order.
+    let child = at + 1
+    for i in first..first + total {
+        let here = child < end && p.nodes[child].name == M_NAME[i]
+        if M_OPT[i] == 1 {
+            w.bits(if here { 1 } else { 0 }, 1)
+        } else if !here {
+            fail .BadValue
+        }
+        if here {
+            child = end_of(p, child)?
+        }
+    }
+    if child != end {
+        fail .BadValue
+    }
+    child = at + 1
+    let key_field: u64 = first + T_LB[ty]
+    let key: u64 = NONE.to_u64()
+    for i in first..first + total {
+        if child < end && p.nodes[child].name == M_NAME[i] {
+            let want = M_TYPE[i].to_u64()
+            if T_KIND[want] == K_OPEN_TYPE {
+                write_open(p, child, mut w, row_type(want, key), depth)?
+            } else {
+                write_value(p, child, mut w, want, depth + 1)?
+                if i == key_field {
+                    key = p.nodes[child].num
+                }
+            }
+            child = end_of(p, child)?
+        }
+    }
+}
+
+fn write_value(p: Pdu, at: u64, mut w: Writer, ty: u64, depth: u64) fails { Error } {
+    if depth > MAX_DEPTH {
+        fail .TooDeep
+    }
+    let end = end_of(p, at)?
+    let node = p.nodes[at]
+    let kind = T_KIND[ty]
+    if node.ty.to_u64() != ty {
+        fail .BadValue
+    }
+    if T_KIND[ty] != K_SEQUENCE && T_KIND[ty] != K_SEQUENCE_OF && T_KIND[ty] != K_CHOICE && end != at + 1 {
+        fail .BadValue
+    }
+    let flags = T_FLAGS[ty]
+    let lb = T_LB[ty]
+    let ub = T_UB[ty]
+    let extensible = (flags & F_EXT) != 0
+    if kind == K_INTEGER {
+        let v = node.num
+        let in_root = v >= lb && v <= ub
+        if extensible {
+            w.bits(if in_root { 0 } else { 1 }, 1)
+        } else if !in_root {
+            fail .BadValue
+        }
+        if in_root {
+            w.constrained(v - lb, ub - lb)?
+        } else {
+            // Two's complement: a set top bit needs a leading zero octet.
+            let n = width(v) / 8 + 1
+            if n > 8 {
+                fail .Unsupported
+            }
+            w.align()
+            w.bits(n, 8)
+            w.bits(v, n * 8)
+        }
+    } else if kind == K_ENUMERATED {
+        let root = T_ROOT[ty].to_u64()
+        let extended = node.num >= root
+        if extensible {
+            w.bits(if extended { 1 } else { 0 }, 1)
+        }
+        if extensible && extended {
+            w.small(node.num - root)?
+        } else {
+            w.constrained(node.num, root - 1)?
+        }
+    } else if kind == K_BIT_STRING || kind == K_OCTET_STRING || kind == K_PRINTABLESTRING || kind == K_VISIBLESTRING || kind == K_OBJECT_IDENTIFIER {
+        write_string(p, at, mut w)?
+    } else if kind == K_SEQUENCE {
+        write_sequence(p, at, mut w, depth)?
+    } else if kind == K_SEQUENCE_OF {
+        let n: u64 = 0
+        loop (child: u64 = at + 1) {
+            if child >= end { break }
+            n += 1
+            continue(end_of(p, child)?)
+        }
+        let bounded = (flags & F_HAS_UB) != 0
+        let in_root = n >= lb && (!bounded || n <= ub)
+        if extensible {
+            w.bits(if in_root { 0 } else { 1 }, 1)
+        } else if !in_root {
+            fail .BadValue
+        }
+        if !in_root || !bounded || ub >= 65536 {
+            if n >= FRAGMENT {
+                fail .Unsupported
+            }
+            w.align()
+            if n < 128 {
+                w.bits(n, 8)
+            } else {
+                w.bits(32768 | n, 16)
+            }
+        } else {
+            w.constrained(n - lb, ub - lb)?
+        }
+        let item = T_FIRST[ty].to_u64()
+        loop (child: u64 = at + 1) {
+            if child >= end { break }
+            write_value(p, child, mut w, item, depth + 1)?
+            continue(end_of(p, child)?)
+        }
+    } else if kind == K_CHOICE {
+        let first = T_FIRST[ty].to_u64()
+        let root = T_ROOT[ty].to_u64()
+        let index = node.num
+        let extended = index >= root
+        if extensible {
+            w.bits(if extended { 1 } else { 0 }, 1)
+        } else if extended {
+            fail .BadValue
+        }
+        if !extended {
+            if at + 1 >= end || end_of(p, at + 1)? != end {
+                fail .BadValue
+            }
+            w.constrained(index, root - 1)?
+            write_value(p, at + 1, mut w, M_TYPE[first + index].to_u64(), depth + 1)?
+        } else {
+            w.small(index - root)?
+            if node.raw {
+                if index < T_TOTAL[ty].to_u64() || node.len == 0 || end != at + 1 {
+                    fail .BadValue
+                }
+                write_raw(p, at, mut w)?
+            } else {
+                if index >= T_TOTAL[ty].to_u64() || at + 1 >= end || end_of(p, at + 1)? != end {
+                    fail .BadValue
+                }
+                let start = w.begin_open()
+                write_value(p, at + 1, mut w, M_TYPE[first + index].to_u64(), depth + 1)?
+                w.end_open(start)
+            }
+        }
+    } else if kind != K_NULL {
+        fail .Unsupported
+    }
+}
+
+/// Encode the tree in `p` as an S1AP-PDU appended to `out`.
+/// Extension additions skipped by `decode` are not written back.
+pub fn encode(p: Pdu, mut out: std.bytes.Bytes) fails { Error } {
+    // A decoded tree's data is at least as long as its encoding.
+    let w = Writer { out: Vec.with_capacity(p.data.len() + 16), used: 0 }
+    write_value(p, 0, mut w, TOP.to_u64(), 0)?
+    out.push_bytes(w.out.view_of())
+}

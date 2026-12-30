@@ -1,0 +1,172 @@
+namespace s1ap
+
+// The hand-written part of the typed codec in typed.blood.
+
+/// A string value: octets `[off, off + len)` of the message's `data`, and its
+/// size `n` in bits (BIT STRING) or octets.
+@derive(Copy)
+pub struct Str {
+    off: u32
+    len: u32
+    n: u32
+}
+
+/// What a typed decode needs besides the reader.
+pub struct Ctx {
+    /// A copy of the input, followed by strings that could not point into it.
+    data: Vec<u8>
+    /// Where the buffer being read starts in `data`.
+    base: u64
+    /// How many list entries may still be decoded.
+    budget: u64
+}
+
+fn Ctx.take(mut c: Ctx, n: u64) fails { Error } {
+    if n > c.budget {
+        fail .TooBig
+    }
+    c.budget -= n
+}
+
+/// The next `bits` bits as a string of `n` units.
+@inline(always)
+fn take_str(buf: [u8], mut r: Reader, mut c: Ctx, bits: u64, n: u64) -> Str fails { Error } {
+    if (r.pos & 7) == 0 && (bits & 7) == 0 {
+        if bits > r.end - r.pos {
+            fail .Truncated
+        }
+        let off = c.base + (r.pos >> 3)
+        r.pos += bits
+        Str { off: off.to_u32(), len: (bits >> 3).to_u32(), n: n.to_u32() }
+    } else {
+        let start = c.data.len()
+        r.take_bits(buf, bits, mut c.data)?
+        Str { off: start.to_u32(), len: (c.data.len() - start).to_u32(), n: n.to_u32() }
+    }
+}
+
+/// A string whose size is not limited to 64K, or lies outside the root: always copied.
+fn dec_long_str(buf: [u8], mut r: Reader, mut c: Ctx, unit: u64) -> Str fails { Error } {
+    let start = c.data.len()
+    let total: u64 = 0
+    loop () {
+        let l = r.length(buf)?
+        r.take_bits(buf, l.n * unit, mut c.data)?
+        total += l.n
+        if !l.more { break }
+        continue()
+    }
+    Str { off: start.to_u32(), len: (c.data.len() - start).to_u32(), n: total.to_u32() }
+}
+
+/// The number of entries of a SEQUENCE OF without a 16-bit upper bound.
+fn dec_long_count(buf: [u8], mut r: Reader) -> u64 fails { Error } {
+    let l = r.length(buf)?
+    if l.more {
+        fail .Unsupported
+    }
+    l.n
+}
+
+/// An INTEGER outside the root of its constraint.
+fn dec_ext_int(buf: [u8], mut r: Reader) -> u64 fails { Error } {
+    let l = r.length(buf)?
+    if l.more || l.n == 0 || l.n > 8 {
+        fail .Unsupported
+    }
+    let first = r.bits(buf, 8)?
+    // Negative values are not used by S1AP.
+    if first >= 128 {
+        fail .Unsupported
+    }
+    let rest = r.bits(buf, (l.n - 1) * 8)?
+    if l.n == 1 { first } else { (first << ((l.n - 1) * 8)) | rest }
+}
+
+fn enc_ext_int(mut w: Writer, v: u64) fails { Error } {
+    let n = width(v) / 8 + 1
+    if n > 8 {
+        fail .Unsupported
+    }
+    w.align()
+    w.bits(n, 8)
+    w.bits(v, n * 8)
+}
+
+/// Skip the extension additions of a SEQUENCE from a newer release.
+fn skip_additions(buf: [u8], mut r: Reader) fails { Error } {
+    let n: u64 = if r.bits(buf, 1)? == 0 { r.bits(buf, 6)? + 1 } else { fail .Unsupported }
+    let bitmap = r.bits(buf, n)?
+    for i in 0..n {
+        if ((bitmap >> (n - 1 - i)) & 1) == 1 {
+            skip_open(buf, mut r)?
+        }
+    }
+}
+
+/// The octets of an open type the schema has no type for.
+fn dec_raw(buf: [u8], mut r: Reader, mut c: Ctx) -> Str fails { Error } {
+    let l = r.length(buf)?
+    if !l.more {
+        if l.n == 0 {
+            fail .BadLength
+        }
+        return take_str(buf, mut r, mut c, l.n * 8, l.n)?
+    }
+    let joined = join_fragments(buf, mut r, l.n)?
+    let start = c.data.len()
+    c.data.push_bytes(joined)
+    Str { off: start.to_u32(), len: joined.len().to_u32(), n: joined.len().to_u32() }
+}
+
+/// The contents of a fragmented open type whose first fragment has `n` octets.
+fn join_fragments(buf: [u8], mut r: Reader, n: u64) -> Vec<u8> fails { Error } {
+    let joined: Vec<u8> = Vec.new()
+    r.take_bits(buf, n * 8, mut joined)?
+    loop () {
+        let next = r.length(buf)?
+        r.take_bits(buf, next.n * 8, mut joined)?
+        if !next.more { break }
+        continue()
+    }
+    joined
+}
+
+fn str_bytes(s: Str, data: [u8]) -> [u8] fails { Error } {
+    let from = s.off.to_u64()
+    if from + s.len.to_u64() > data.len() {
+        fail .BadValue
+    }
+    data[from..from + s.len.to_u64()]
+}
+
+fn enc_raw(s: Str, data: [u8], mut w: Writer) fails { Error } {
+    let bytes = str_bytes(s, data)?
+    if bytes.len() == 0 {
+        fail .BadValue
+    }
+    w.unbounded(bytes, 0, bytes.len(), 8)
+}
+
+// ---- the text form that s1ap-tool prints ----
+
+fn push_hex(mut out: std.bytes.Bytes, b: [u8]) {
+    let digits = "0123456789abcdef"
+    for i in 0..b.len() {
+        out.push_byte(digits.byte((b[i] >> 4).to_u64()))
+        out.push_byte(digits.byte((b[i] & 15).to_u64()))
+    }
+}
+
+fn dump_raw(s: Str, data: [u8], mut out: std.bytes.Bytes) fails { Error } {
+    out.push_str("raw:")
+    push_hex(mut out, str_bytes(s, data)?)
+}
+
+/// A separator before every entry of a list but the first.
+fn comma(mut out: std.bytes.Bytes, mut first: bool) {
+    if !first {
+        out.push_str(",")
+    }
+    first = false
+}

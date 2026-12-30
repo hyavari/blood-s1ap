@@ -1,0 +1,8 @@
+Package {
+    name: "s1ap_tool"
+    version: "0.1.0"
+    entry: "s1ap_tool.main"
+    deps: [
+        Dep { name: "s1ap", source: .Path { path: "../s1ap" } }
+    ]
+}

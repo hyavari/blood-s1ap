@@ -1,0 +1,136 @@
+namespace s1ap
+
+// ErrorIndication with MME-UE-S1AP-ID 5 and eNB-UE-S1AP-ID 1.
+const SAMPLE: [u8; 19] = [0, 15, 64, 15, 0, 0, 2, 0, 0, 64, 2, 0, 5, 0, 8, 64, 2, 0, 1]
+
+fn sample(mut p: Pdu) fails { Error } {
+    let input: Vec<u8> = Vec.new()
+    for i in 0..19 {
+        input.push(SAMPLE[i])
+    }
+    decode(input, mut p)?
+}
+
+fn encodes(p: Pdu) -> bool {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let r = try encode(p, mut out)
+    r.is_ok()
+}
+
+/// The node of the first IE's open type value.
+fn first_open(p: Pdu) -> u64 {
+    loop (i: u64 = 0) {
+        if T_KIND[p.nodes[i].ty.to_u64()] == K_OPEN_TYPE && p.nodes[i].name != NONE && NAMES[p.nodes[i].name.to_u64()] == "value" {
+            let inner = T_KIND[p.nodes[i + 1].ty.to_u64()]
+            if inner == K_INTEGER { break i }
+        }
+        continue(i + 1)
+    }
+}
+
+test "the sample round-trips" {
+    let p = Pdu.new()
+    sample(mut p)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode(p, mut out)?
+    assert out.len() == 19
+}
+
+test "encode refuses a child type outside the schema" {
+    let p = Pdu.new()
+    sample(mut p)?
+    let at = first_open(p)
+    p.nodes[at + 1].ty = 99999
+    assert !encodes(p)
+}
+
+test "encode refuses a value that does not match its IE id" {
+    let p = Pdu.new()
+    sample(mut p)?
+    let at = first_open(p)
+    // The id of this IE comes two nodes before its value: id, criticality, value.
+    p.nodes[at - 2].num = 8
+    assert !encodes(p)
+}
+
+test "encode refuses an open type without a child" {
+    let p = Pdu.new()
+    sample(mut p)?
+    let at = first_open(p)
+    p.nodes[at].end = (at + 1).to_u32()
+    assert !encodes(p)
+}
+
+test "decode refuses an empty open type" {
+    // The last IE's value has length 0 where one octet of 00 is needed (X.691 10.2.1).
+    let input: Vec<u8> = Vec.new()
+    for b in [0u8, 43, 0, 19, 0, 0, 3, 0, 14, 0, 2, 18, 52, 0, 15, 0, 2, 86, 120, 0, 191, 64, 0] {
+        input.push(b)
+    }
+    let p = Pdu.new()
+    let r = try decode(input, mut p)
+    assert r.is_err()
+}
+
+fn sample_message() -> Message fails { Error } {
+    let input: Vec<u8> = Vec.new()
+    for i in 0..19 {
+        input.push(SAMPLE[i])
+    }
+    decode_message(input)?
+}
+
+test "the typed sample round-trips" {
+    let m = sample_message()?
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_message(m, mut out)?
+    assert out.len() == 19
+    for i in 0..19 {
+        assert out.view_of()[i] == SAMPLE[i]
+    }
+}
+
+test "the typed decoder refuses an empty open type" {
+    let input: Vec<u8> = Vec.new()
+    for b in [0u8, 15, 64, 3, 0, 0, 0] {
+        input.push(b)
+    }
+    assert (try decode_message(input)).is_ok()
+    input[3] = 0
+    assert (try decode_message(input)).is_err()
+}
+
+test "the typed decoder refuses a truncated message" {
+    let input: Vec<u8> = Vec.new()
+    for i in 0..18 {
+        input.push(SAMPLE[i])
+    }
+    assert (try decode_message(input)).is_err()
+}
+
+/// Append a copy of the last node and grow every subtree that ends at the end of the
+/// tree. With `under_leaf` the copy becomes a child of the last value, otherwise its sibling.
+fn add_surplus(mut p: Pdu, under_leaf: bool) {
+    let n = p.nodes.len()
+    let copy = p.nodes[n - 1]
+    for i in 0..n {
+        if p.nodes[i].end.to_u64() == n && (under_leaf || i != n - 1) {
+            p.nodes[i].end = (n + 1).to_u32()
+        }
+    }
+    p.nodes.push(Node { end: (n + 1).to_u32(), name: copy.name, ty: copy.ty, num: copy.num, off: copy.off, len: copy.len, raw: copy.raw })
+}
+
+test "encode refuses a child under a scalar" {
+    let p = Pdu.new()
+    sample(mut p)?
+    add_surplus(mut p, true)
+    assert !encodes(p)
+}
+
+test "encode refuses a second value in an open type" {
+    let p = Pdu.new()
+    sample(mut p)?
+    add_surplus(mut p, false)
+    assert !encodes(p)
+}

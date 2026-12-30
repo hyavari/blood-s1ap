@@ -1,0 +1,1 @@
+Workspace { members: ["s1ap", "s1ap-tool", "s1ap-bench"], toolchain: "0.0.25" }
